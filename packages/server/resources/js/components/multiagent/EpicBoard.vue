@@ -5,28 +5,12 @@
       <h3 class="epic-board-title">{{ t('multiagentEpicboard.epics') }}</h3>
       <div class="epic-header-actions">
         <!-- Bascule Actifs / Archivés (l'archivage est réversible côté backend) -->
-        <div class="archive-toggle" role="tablist" :aria-label="t('multiagentEpicboard.archived')">
-          <button
-            type="button"
-            class="archive-toggle-btn"
-            :class="{ active: !showArchived }"
-            role="tab"
-            :aria-selected="!showArchived"
-            @click="$emit('toggle-archived', false)"
-          >
-            {{ t('multiagentEpicboard.active') }}
-          </button>
-          <button
-            type="button"
-            class="archive-toggle-btn"
-            :class="{ active: showArchived }"
-            role="tab"
-            :aria-selected="showArchived"
-            @click="$emit('toggle-archived', true)"
-          >
-            {{ t('multiagentEpicboard.archived') }}
-          </button>
-        </div>
+        <ShowArchivedToggle
+          :model-value="showArchived"
+          :active-label="t('multiagentEpicboard.active')"
+          :archived-label="t('multiagentEpicboard.archived')"
+          @update:model-value="$emit('toggle-archived', $event)"
+        />
         <!-- Création réservée à la vue active (on ne crée pas un épic archivé) -->
         <button
           v-if="!showArchived"
@@ -146,9 +130,11 @@
               <span class="pr-state">{{ t(`multiagentEpicboard.${PR_STATE_LABEL_KEYS[epic.pr_state ?? 'open']}`) }}</span>
             </a>
 
-            <!-- Sinon : bouton de génération (désactivé pendant le dispatch) -->
+            <!-- Sinon : bouton de génération (désactivé pendant le dispatch).
+                 Masqué une fois l'epic shippé (pr_done) — sa PR est mergée,
+                 plus rien à (re)générer. -->
             <button
-              v-else
+              v-else-if="!epic.pr_done"
               type="button"
               class="epic-pr-btn"
               :disabled="isFinalizing(epic)"
@@ -159,6 +145,17 @@
               <svg v-else viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="13" height="13"><circle cx="18" cy="18" r="3" /><circle cx="6" cy="6" r="3" /><path d="M6 21V9a9 9 0 0 0 9 9" /></svg>
               {{ isFinalizing(epic) ? t('multiagentEpicboard.generatingPr') : t('multiagentEpicboard.generatePr') }}
             </button>
+
+            <!-- Shipped: pr_done but no live PR link to render — show the
+                 merged/shipped marker so the state is never blank. -->
+            <span
+              v-else
+              class="epic-pr-shipped"
+              :title="t('multiagentEpicboard.prShippedTitle')"
+            >
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="13" height="13"><path d="M20 6 9 17l-5-5" /></svg>
+              {{ t('multiagentEpicboard.prShipped') }}
+            </span>
           </div>
         </div>
       </div>
@@ -180,6 +177,7 @@
 import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
 import StatusBadge from '@/components/common/StatusBadge.vue';
+import ShowArchivedToggle from '@/components/common/ShowArchivedToggle.vue';
 import type { DecompositionStatus, Epic, EpicPrState } from '@/types/multiagent';
 
 const { t } = useI18n();
@@ -290,34 +288,6 @@ const decompositionTitle = (epic: Epic): string => {
   display: inline-flex;
   align-items: center;
   gap: 0.5rem;
-}
-
-/* Bascule Actifs / Archivés */
-.archive-toggle {
-  display: inline-flex;
-  border: 1px solid color-mix(in srgb, var(--accent-purple) 25%, transparent);
-  border-radius: 0.375rem;
-  overflow: hidden;
-}
-
-.archive-toggle-btn {
-  padding: 0.18rem 0.5rem;
-  font-size: 0.7rem;
-  font-weight: 600;
-  color: var(--text-muted);
-  background: transparent;
-  transition: color 0.15s, background-color 0.15s;
-}
-.archive-toggle-btn:hover {
-  color: var(--text-secondary);
-}
-.archive-toggle-btn.active {
-  color: var(--accent-purple);
-  background: color-mix(in srgb, var(--accent-purple) 14%, transparent);
-}
-.archive-toggle-btn:focus-visible {
-  outline: 2px solid var(--accent-purple);
-  outline-offset: -2px;
 }
 
 .add-epic-btn {
@@ -627,6 +597,18 @@ const decompositionTitle = (epic: Epic): string => {
   border: 1.5px solid currentColor;
   border-top-color: transparent;
   animation: deco-spin 0.7s linear infinite;
+}
+
+.epic-pr-shipped {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  font-size: 0.6875rem;
+  font-weight: 600;
+  color: var(--accent-purple);
+  background: color-mix(in srgb, var(--accent-purple) 12%, transparent);
+  padding: 0.2rem 0.5rem;
+  border-radius: 0.375rem;
 }
 
 /* ----- Empty state ----- */

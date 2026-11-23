@@ -13,6 +13,7 @@ import type {
   FileLock,
   ClaudeInstance,
   ActivityLog,
+  TokenBudget,
 } from "@/types";
 import { projectsApi, tasksApi, locksApi } from "@/services/api";
 import { websocket } from "@/services/websocket";
@@ -52,9 +53,15 @@ interface ProjectsState {
   instances: ClaudeInstance[];
   activityLogs: ActivityLog[];
   contextChunks: ContextChunk[];
+  tokenBudget: TokenBudget | null;
+  isLoadingTokenBudget: boolean;
   isLoading: boolean;
   error: string | null;
   selectedProjectId: string | null;
+  // UI toggle for "show tasks under archived epics" (ephemeral — not persisted;
+  // drives the `?archived=true` filter on fetchTasks, so both the task lists and
+  // the counts derived from them honor it).
+  showArchived: boolean;
 
   // Getters
   selectedProject: () => SharedProject | undefined;
@@ -76,12 +83,16 @@ interface ProjectsState {
   fetchArchivedProjects: (machineId: string) => Promise<void>;
   archiveProject: (id: string) => Promise<void>;
   unarchiveProject: (id: string) => Promise<void>;
+  /** Fetch aggregated token usage + cost estimate for a project. */
+  fetchTokenBudget: (id: string) => Promise<TokenBudget>;
   /** Realtime: drop an externally-archived project from the active list. */
   applyProjectArchived: (projectId: string) => void;
   /** Realtime: an externally-restored project re-enters the active list. */
   applyProjectUnarchived: (projectId: string, machineId?: string) => void;
 
   // Actions - Tasks
+  setShowArchived: (value: boolean) => void;
+  toggleShowArchived: () => void;
   fetchTasks: (projectId: string) => Promise<void>;
   createTask: (
     projectId: string,
@@ -139,9 +150,12 @@ export const useProjectsStore = create<ProjectsState>()(
       instances: [],
       activityLogs: [],
       contextChunks: [],
+      tokenBudget: null,
+      isLoadingTokenBudget: false,
       isLoading: false,
       error: null,
       selectedProjectId: null,
+      showArchived: false,
 
       // Getters
       selectedProject: () =>
@@ -287,6 +301,21 @@ export const useProjectsStore = create<ProjectsState>()(
         }));
       },
 
+      fetchTokenBudget: async (id: string) => {
+        set({ isLoadingTokenBudget: true });
+        try {
+          const response = await projectsApi.tokenBudget(id);
+          const budget = response.data!;
+          set({ tokenBudget: budget, isLoadingTokenBudget: false });
+          return budget;
+        } catch (err) {
+          const message =
+            err instanceof Error ? err.message : "Failed to fetch token budget";
+          set({ isLoadingTokenBudget: false, error: message });
+          throw err;
+        }
+      },
+
       applyProjectArchived: (projectId: string) => {
         set((state) => {
           if (!state.projects.some((p) => p.id === projectId)) return state;
@@ -311,9 +340,20 @@ export const useProjectsStore = create<ProjectsState>()(
       },
 
       // Tasks
+      setShowArchived: (value: boolean) => set({ showArchived: value }),
+
+      toggleShowArchived: () =>
+        set((state) => ({ showArchived: !state.showArchived })),
+
       fetchTasks: async (projectId: string) => {
         try {
-          const response = await tasksApi.list(projectId);
+          // Honor the showArchived toggle: when on, the backend stops hiding
+          // tasks that belong to archived epics. The whole task panel (lists AND
+          // the counts derived from the `tasks` array — pending/done badges,
+          // story-point totals) follows this single flag.
+          const response = await tasksApi.list(projectId, {
+            archived: get().showArchived,
+          });
           set((state) => ({
             tasks: [
               ...state.tasks.filter((t) => t.projectId !== projectId),

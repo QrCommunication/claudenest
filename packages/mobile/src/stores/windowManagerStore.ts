@@ -1,284 +1,227 @@
 /**
- * Window Manager store (Zustand) — the brain of the "Claude OS" tablet shell.
+ * Window Manager Store — Zustand
  *
- * Pure, NON-persisted client-only UI state: open windows, their geometry and
- * focus order, and virtual workspaces. Every mutation is immutable and uses a
- * monotonic `seq` counter (never Date.now()/Math.random()), so the reducers are
- * deterministic and unit-testable. Geometry math lives in utils/windowGeometry.
+ * Tracks the state of "windows" in the Claude OS shell: which windowed entities
+ * (sessions, panels) are open, which one is focused (foreground), and which are
+ * minimized to the taskbar/dock. Decoupled from React Navigation so the Dock
+ * and WindowFrame chrome can render focus/minimize state without prop-drilling.
+ *
+ * Ordering uses monotonic sequence numbers (NOT timestamps) for deterministic,
+ * test-friendly behaviour:
+ *  - openSeq  → stable dock order (icons keep their slot when focus changes)
+ *  - focusSeq → MRU order, drives the next-focus pick on minimize/close
+ *
+ * This store owns STATE only — wiring it to live sessions and the Dock/
+ * WindowFrame UI are separate tasks.
  */
 
 import { create } from "zustand";
-import {
-  type DesktopRect,
-  type SnapZone,
-  type WindowBounds,
-  boundsForZone,
-  cascadeBounds,
-  clampToDesktop,
-  defaultBoundsFor,
-  tileGrid,
-} from "@/utils/windowGeometry";
+import type { ManagedWindow, OpenWindowInput, WindowBounds } from "@/types";
+import { MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT } from "@/utils/windowGeometry";
 
-export type WindowAccent = "purple" | "cyan";
-
-/** A window's lifecycle/layout state. The exact tile zone is captured in bounds. */
-export type WindowState = "normal" | "minimized" | "maximized" | "tiled";
-
-export interface ManagedWindow {
-  id: string;
-  appId: string;
-  /** Identifies a specific instance (e.g. sessionId, projectId). */
-  instanceKey?: string;
-  title: string;
-  icon: string;
-  accent: WindowAccent;
-  workspaceId: string;
-  bounds: WindowBounds;
-  /** Saved bounds to restore after maximize/tile. */
-  prevBounds?: WindowBounds;
-  state: WindowState;
-  /** Focus order (MRU): higher = on top / most recently focused. */
-  zIndex: number;
-  /** Stable open order: the taskbar/window-list sorts by this, not by focus. */
-  openSeq: number;
-  params?: Record<string, unknown>;
-}
-
-export interface Workspace {
-  id: string;
-  name: string;
-}
-
-export interface OpenAppInput {
-  appId: string;
-  instanceKey?: string;
-  title: string;
-  icon: string;
-  accent?: WindowAccent;
-  /** When true, re-opening focuses the single existing window instead of duplicating. */
-  singleInstance?: boolean;
-  /** Requested opening size (defaults to a comfortable medium window). */
-  size?: { w: number; h: number };
-  params?: Record<string, unknown>;
-}
-
-type WindowPatch = Partial<
-  Pick<ManagedWindow, "title" | "icon" | "accent" | "params">
->;
+/** Default floating size for a freshly opened window (logical pixels). */
+const DEFAULT_WIDTH = 480;
+const DEFAULT_HEIGHT = 360;
+/** Top-left anchor of the cascade and the per-window stagger step. */
+const CASCADE_ORIGIN = 24;
+const CASCADE_STEP = 28;
+/** How many windows the cascade staggers before wrapping back to the origin. */
+const CASCADE_SPAN = 6;
+/**
+ * Lower bounds enforced by resizeWindow so a window can't collapse to nothing.
+ * Single source of truth lives in `windowGeometry` so the gesture math and the
+ * store clamp agree.
+ */
+const MIN_WIDTH = MIN_WINDOW_WIDTH;
+const MIN_HEIGHT = MIN_WINDOW_HEIGHT;
 
 interface WindowManagerState {
+  /** Open windows keyed by their entity id. */
   windows: Record<string, ManagedWindow>;
-  workspaces: Record<string, Workspace>;
-  workspaceOrder: string[];
-  activeWorkspaceId: string;
+  /** Id of the foreground (focused) window, or null when none is focused. */
   focusedId: string | null;
-  desktop: DesktopRect;
+  /** Internal monotonic counter feeding openSeq/focusSeq. */
   seq: number;
 
-  openApp: (input: OpenAppInput) => string;
-  focusWindow: (id: string) => void;
-  moveWindow: (id: string, x: number, y: number) => void;
-  resizeWindow: (id: string, bounds: WindowBounds) => void;
-  minimizeWindow: (id: string) => void;
-  restoreWindow: (id: string) => void;
-  toggleMaximize: (id: string) => void;
-  snapWindow: (id: string, zone: SnapZone) => void;
-  tileAll: () => void;
-  cascadeAll: () => void;
+  /** Register a window (creating it if absent) and bring it to the foreground. */
+  openWindow: (input: OpenWindowInput) => void;
+  /** Remove a window; refocuses the next MRU window if it was focused. */
   closeWindow: (id: string) => void;
-  updateWindow: (id: string, patch: WindowPatch) => void;
-  setDesktopSize: (size: DesktopRect) => void;
-  createWorkspace: (name?: string) => string;
-  switchWorkspace: (id: string) => void;
-  moveWindowToWorkspace: (id: string, workspaceId: string) => void;
-  closeWorkspace: (id: string) => void;
+  /** Bring an existing window to the foreground (no-op if unknown). */
+  focusWindow: (id: string) => void;
+  /** Send a window to the taskbar; refocuses the next MRU window if it was focused. */
+  minimizeWindow: (id: string) => void;
+  /** Un-minimize a window and bring it to the foreground (alias of focus). */
+  restoreWindow: (id: string) => void;
+  /** Mark a window full-bleed and bring it to the foreground (no-op if unknown). */
+  maximizeWindow: (id: string) => void;
+  /** Toggle a window's maximized flag and focus it (no-op if unknown). */
+  toggleMaximize: (id: string) => void;
+  /** Move a floating window's top-left corner; un-maximizes it first. */
+  moveWindow: (id: string, position: { x: number; y: number }) => void;
+  /** Resize a floating window (clamped to MIN_WIDTH/MIN_HEIGHT); un-maximizes it first. */
+  resizeWindow: (id: string, size: { width: number; height: number }) => void;
+  /** Patch a window's display fields (title/icon) in place. */
+  updateWindow: (
+    id: string,
+    patch: Partial<Pick<ManagedWindow, "title" | "icon">>,
+  ) => void;
+  /** Clear all window state (e.g. on sign-out). */
   reset: () => void;
 }
 
-const DEFAULT_WORKSPACE_ID = "ws-1";
-const DEFAULT_SIZE = { w: 720, h: 520 };
-
-type WindowManagerData = Pick<
-  WindowManagerState,
-  | "windows"
-  | "workspaces"
-  | "workspaceOrder"
-  | "activeWorkspaceId"
-  | "focusedId"
-  | "desktop"
-  | "seq"
->;
-
-function createInitialData(): WindowManagerData {
-  return {
-    windows: {},
-    workspaces: {
-      [DEFAULT_WORKSPACE_ID]: { id: DEFAULT_WORKSPACE_ID, name: "Desk 1" },
-    },
-    workspaceOrder: [DEFAULT_WORKSPACE_ID],
-    activeWorkspaceId: DEFAULT_WORKSPACE_ID,
-    focusedId: null,
-    desktop: { w: 1280, h: 800 },
-    seq: 0,
-  };
+/**
+ * Default cascade geometry for a new window, staggered by its open order so
+ * stacked windows don't sit pixel-perfect on top of each other. Uses the
+ * monotonic seq (NOT a timestamp) to stay deterministic for tests.
+ */
+function cascadeBounds(seq: number): WindowBounds {
+  const offset = CASCADE_ORIGIN + (seq % CASCADE_SPAN) * CASCADE_STEP;
+  return { x: offset, y: offset, width: DEFAULT_WIDTH, height: DEFAULT_HEIGHT };
 }
 
-/** The next window to focus in a workspace: highest zIndex, not minimized. */
+/**
+ * Pick the foreground window after the current one leaves focus (minimize or
+ * close): the non-minimized window with the highest focusSeq, excluding
+ * `excludeId`. Returns null when nothing focusable is left.
+ */
 function pickNextFocus(
   windows: Record<string, ManagedWindow>,
-  workspaceId: string,
+  excludeId: string,
 ): string | null {
   let best: ManagedWindow | null = null;
-  for (const w of Object.values(windows)) {
-    if (w.workspaceId !== workspaceId) continue;
-    if (w.state === "minimized") continue;
-    if (!best || w.zIndex > best.zIndex) best = w;
+  for (const win of Object.values(windows)) {
+    if (win.id === excludeId || win.minimized) continue;
+    if (!best || win.focusSeq > best.focusSeq) best = win;
   }
   return best ? best.id : null;
 }
 
-/**
- * Pure selector: windows of a workspace in stable open order (by openSeq).
- * Used by the taskbar/window-list so it doesn't reorder on focus changes.
- */
-export function selectOrderedWindows(
-  state: Pick<WindowManagerState, "windows" | "activeWorkspaceId">,
-  workspaceId?: string,
-): ManagedWindow[] {
-  const wsId = workspaceId ?? state.activeWorkspaceId;
-  return Object.values(state.windows)
-    .filter((w) => w.workspaceId === wsId)
-    .sort((a, b) => a.openSeq - b.openSeq);
-}
+export const useWindowManagerStore = create<WindowManagerState>((set, get) => ({
+  windows: {},
+  focusedId: null,
+  seq: 0,
 
-export const useWindowManagerStore = create<WindowManagerState>((set) => ({
-  ...createInitialData(),
-
-  openApp: (input) => {
-    let resultId = "";
+  openWindow: (input) =>
     set((state) => {
-      const seq = state.seq + 1;
-
-      if (input.singleInstance) {
-        const existing = Object.values(state.windows).find(
-          (w) => w.appId === input.appId,
-        );
-        if (existing) {
-          resultId = existing.id;
-          return {
-            seq,
-            activeWorkspaceId: existing.workspaceId,
-            focusedId: existing.id,
-            windows: {
-              ...state.windows,
-              [existing.id]: {
-                ...existing,
-                state:
-                  existing.state === "minimized" ? "normal" : existing.state,
-                zIndex: seq,
-              },
-            },
+      const existing = state.windows[input.id];
+      const seq = state.seq;
+      const win: ManagedWindow = existing
+        ? { ...existing, minimized: false, focusSeq: seq }
+        : {
+            id: input.id,
+            kind: input.kind,
+            title: input.title,
+            icon: input.icon,
+            minimized: false,
+            maximized: false,
+            bounds: { ...cascadeBounds(seq), ...input.bounds },
+            openSeq: seq,
+            focusSeq: seq,
           };
-        }
-      }
 
-      const id = input.instanceKey
-        ? `${input.appId}:${input.instanceKey}`
-        : `${input.appId}#${seq}`;
-
-      const existing = state.windows[id];
-      if (existing) {
-        resultId = id;
-        return {
-          seq,
-          activeWorkspaceId: existing.workspaceId,
-          focusedId: id,
-          windows: {
-            ...state.windows,
-            [id]: {
-              ...existing,
-              state: existing.state === "minimized" ? "normal" : existing.state,
-              zIndex: seq,
-            },
-          },
-        };
-      }
-
-      resultId = id;
-      const count = Object.keys(state.windows).length;
-      const bounds = defaultBoundsFor(
-        input.size ?? DEFAULT_SIZE,
-        state.desktop,
-        count,
-      );
-      const win: ManagedWindow = {
-        id,
-        appId: input.appId,
-        instanceKey: input.instanceKey,
-        title: input.title,
-        icon: input.icon,
-        accent: input.accent ?? "purple",
-        workspaceId: state.activeWorkspaceId,
-        bounds,
-        state: "normal",
-        zIndex: seq,
-        openSeq: seq,
-        params: input.params,
+      return {
+        windows: { ...state.windows, [input.id]: win },
+        focusedId: input.id,
+        seq: seq + 1,
       };
-      return { seq, focusedId: id, windows: { ...state.windows, [id]: win } };
-    });
-    return resultId;
-  },
+    }),
 
   focusWindow: (id) =>
     set((state) => {
-      const w = state.windows[id];
-      if (!w) return state;
-      const seq = state.seq + 1;
+      const existing = state.windows[id];
+      if (!existing) return state;
+
+      const seq = state.seq;
       return {
-        seq,
+        windows: {
+          ...state.windows,
+          [id]: { ...existing, minimized: false, focusSeq: seq },
+        },
         focusedId: id,
+        seq: seq + 1,
+      };
+    }),
+
+  // Restoring a minimized window is exactly "unminimize + focus".
+  restoreWindow: (id) => get().focusWindow(id),
+
+  maximizeWindow: (id) =>
+    set((state) => {
+      const existing = state.windows[id];
+      if (!existing) return state;
+
+      const seq = state.seq;
+      return {
         windows: {
           ...state.windows,
           [id]: {
-            ...w,
-            state: w.state === "minimized" ? "normal" : w.state,
-            zIndex: seq,
+            ...existing,
+            minimized: false,
+            maximized: true,
+            focusSeq: seq,
+          },
+        },
+        focusedId: id,
+        seq: seq + 1,
+      };
+    }),
+
+  toggleMaximize: (id) =>
+    set((state) => {
+      const existing = state.windows[id];
+      if (!existing) return state;
+
+      const seq = state.seq;
+      return {
+        windows: {
+          ...state.windows,
+          [id]: {
+            ...existing,
+            minimized: false,
+            maximized: !existing.maximized,
+            focusSeq: seq,
+          },
+        },
+        focusedId: id,
+        seq: seq + 1,
+      };
+    }),
+
+  moveWindow: (id, position) =>
+    set((state) => {
+      const existing = state.windows[id];
+      if (!existing) return state;
+
+      return {
+        windows: {
+          ...state.windows,
+          [id]: {
+            ...existing,
+            // Dragging a maximized window pops it back to floating geometry.
+            maximized: false,
+            bounds: { ...existing.bounds, x: position.x, y: position.y },
           },
         },
       };
     }),
 
-  moveWindow: (id, x, y) =>
+  resizeWindow: (id, size) =>
     set((state) => {
-      const w = state.windows[id];
-      if (!w) return state;
-      const size =
-        w.state === "maximized" && w.prevBounds ? w.prevBounds : w.bounds;
-      const bounds = clampToDesktop(
-        { x, y, w: size.w, h: size.h },
-        state.desktop,
-      );
-      return {
-        windows: {
-          ...state.windows,
-          [id]: { ...w, bounds, state: "normal", prevBounds: undefined },
-        },
-      };
-    }),
+      const existing = state.windows[id];
+      if (!existing) return state;
 
-  resizeWindow: (id, bounds) =>
-    set((state) => {
-      const w = state.windows[id];
-      if (!w) return state;
       return {
         windows: {
           ...state.windows,
           [id]: {
-            ...w,
-            bounds: clampToDesktop(bounds, state.desktop),
-            state: "normal",
-            prevBounds: undefined,
+            ...existing,
+            maximized: false,
+            bounds: {
+              ...existing.bounds,
+              width: Math.max(MIN_WIDTH, size.width),
+              height: Math.max(MIN_HEIGHT, size.height),
+            },
           },
         },
       };
@@ -286,230 +229,71 @@ export const useWindowManagerStore = create<WindowManagerState>((set) => ({
 
   minimizeWindow: (id) =>
     set((state) => {
-      const w = state.windows[id];
-      if (!w) return state;
+      const existing = state.windows[id];
+      if (!existing || existing.minimized) return state;
+
       const windows = {
         ...state.windows,
-        [id]: { ...w, state: "minimized" as const },
+        [id]: { ...existing, minimized: true },
       };
       const focusedId =
-        state.focusedId === id
-          ? pickNextFocus(windows, state.activeWorkspaceId)
-          : state.focusedId;
+        state.focusedId === id ? pickNextFocus(windows, id) : state.focusedId;
+
       return { windows, focusedId };
-    }),
-
-  restoreWindow: (id) =>
-    set((state) => {
-      const w = state.windows[id];
-      if (!w) return state;
-      const seq = state.seq + 1;
-      return {
-        seq,
-        focusedId: id,
-        activeWorkspaceId: w.workspaceId,
-        windows: {
-          ...state.windows,
-          [id]: {
-            ...w,
-            state: w.state === "minimized" ? "normal" : w.state,
-            zIndex: seq,
-          },
-        },
-      };
-    }),
-
-  toggleMaximize: (id) =>
-    set((state) => {
-      const w = state.windows[id];
-      if (!w) return state;
-      const seq = state.seq + 1;
-      if (w.state === "maximized") {
-        const bounds = w.prevBounds
-          ? clampToDesktop(w.prevBounds, state.desktop)
-          : w.bounds;
-        return {
-          seq,
-          focusedId: id,
-          windows: {
-            ...state.windows,
-            [id]: {
-              ...w,
-              bounds,
-              state: "normal",
-              prevBounds: undefined,
-              zIndex: seq,
-            },
-          },
-        };
-      }
-      return {
-        seq,
-        focusedId: id,
-        windows: {
-          ...state.windows,
-          [id]: {
-            ...w,
-            prevBounds: w.bounds,
-            bounds: { x: 0, y: 0, w: state.desktop.w, h: state.desktop.h },
-            state: "maximized",
-            zIndex: seq,
-          },
-        },
-      };
-    }),
-
-  snapWindow: (id, zone) =>
-    set((state) => {
-      const w = state.windows[id];
-      if (!w) return state;
-      const seq = state.seq + 1;
-      const prevBounds = w.state === "normal" ? w.bounds : w.prevBounds;
-      return {
-        seq,
-        focusedId: id,
-        windows: {
-          ...state.windows,
-          [id]: {
-            ...w,
-            bounds: boundsForZone(zone, state.desktop),
-            state: zone === "maximize" ? "maximized" : "tiled",
-            prevBounds,
-            zIndex: seq,
-          },
-        },
-      };
-    }),
-
-  tileAll: () =>
-    set((state) => {
-      const visible = selectOrderedWindows(state).filter(
-        (w) => w.state !== "minimized",
-      );
-      const grid = tileGrid(visible.length, state.desktop);
-      const windows = { ...state.windows };
-      visible.forEach((w, i) => {
-        windows[w.id] = {
-          ...w,
-          bounds: grid[i] ?? w.bounds,
-          state: "tiled",
-          prevBounds: w.state === "normal" ? w.bounds : w.prevBounds,
-        };
-      });
-      return { windows };
-    }),
-
-  cascadeAll: () =>
-    set((state) => {
-      const visible = selectOrderedWindows(state).filter(
-        (w) => w.state !== "minimized",
-      );
-      const windows = { ...state.windows };
-      visible.forEach((w, i) => {
-        windows[w.id] = {
-          ...w,
-          bounds: cascadeBounds(i, state.desktop),
-          state: "normal",
-          prevBounds: undefined,
-        };
-      });
-      return { windows };
     }),
 
   closeWindow: (id) =>
     set((state) => {
-      if (!state.windows[id]) return state;
+      if (!(id in state.windows)) return state;
+
       const windows = { ...state.windows };
       delete windows[id];
       const focusedId =
-        state.focusedId === id
-          ? pickNextFocus(windows, state.activeWorkspaceId)
-          : state.focusedId;
+        state.focusedId === id ? pickNextFocus(windows, id) : state.focusedId;
+
       return { windows, focusedId };
     }),
 
   updateWindow: (id, patch) =>
     set((state) => {
-      const w = state.windows[id];
-      if (!w) return state;
-      return { windows: { ...state.windows, [id]: { ...w, ...patch } } };
-    }),
+      const existing = state.windows[id];
+      if (!existing) return state;
 
-  setDesktopSize: (size) =>
-    set((state) => {
-      const windows: Record<string, ManagedWindow> = {};
-      for (const [id, w] of Object.entries(state.windows)) {
-        windows[id] =
-          w.state === "maximized"
-            ? { ...w, bounds: { x: 0, y: 0, w: size.w, h: size.h } }
-            : { ...w, bounds: clampToDesktop(w.bounds, size) };
-      }
-      return { desktop: size, windows };
-    }),
-
-  createWorkspace: (name) => {
-    let id = "";
-    set((state) => {
-      const seq = state.seq + 1;
-      id = `ws#${seq}`;
-      const ws: Workspace = {
-        id,
-        name: name ?? `Desk ${state.workspaceOrder.length + 1}`,
-      };
       return {
-        seq,
-        workspaces: { ...state.workspaces, [id]: ws },
-        workspaceOrder: [...state.workspaceOrder, id],
-      };
-    });
-    return id;
-  },
-
-  switchWorkspace: (id) =>
-    set((state) => {
-      if (!state.workspaces[id]) return state;
-      return {
-        activeWorkspaceId: id,
-        focusedId: pickNextFocus(state.windows, id),
+        windows: { ...state.windows, [id]: { ...existing, ...patch } },
       };
     }),
 
-  moveWindowToWorkspace: (id, workspaceId) =>
-    set((state) => {
-      const w = state.windows[id];
-      if (!w || !state.workspaces[workspaceId]) return state;
-      const windows = { ...state.windows, [id]: { ...w, workspaceId } };
-      const focusedId =
-        state.focusedId === id
-          ? pickNextFocus(windows, state.activeWorkspaceId)
-          : state.focusedId;
-      return { windows, focusedId };
-    }),
-
-  closeWorkspace: (id) =>
-    set((state) => {
-      if (state.workspaceOrder.length <= 1 || !state.workspaces[id]) {
-        return state;
-      }
-      const workspaces = { ...state.workspaces };
-      delete workspaces[id];
-      const workspaceOrder = state.workspaceOrder.filter((w) => w !== id);
-      const windows: Record<string, ManagedWindow> = {};
-      for (const [wid, w] of Object.entries(state.windows)) {
-        if (w.workspaceId !== id) windows[wid] = w;
-      }
-      const activeWorkspaceId =
-        state.activeWorkspaceId === id
-          ? workspaceOrder[0]
-          : state.activeWorkspaceId;
-      return {
-        workspaces,
-        workspaceOrder,
-        windows,
-        activeWorkspaceId,
-        focusedId: pickNextFocus(windows, activeWorkspaceId),
-      };
-    }),
-
-  reset: () => set(createInitialData()),
+  reset: () => set({ windows: {}, focusedId: null, seq: 0 }),
 }));
+
+/**
+ * Windows in stable dock/taskbar order (by creation), independent of focus.
+ * Pure selector — use as `useWindowManagerStore(selectOrderedWindows)`.
+ */
+export function selectOrderedWindows(
+  state: WindowManagerState,
+): ManagedWindow[] {
+  return Object.values(state.windows).sort((a, b) => a.openSeq - b.openSeq);
+}
+
+/** What tapping a window's taskbar tile should do. */
+export type TaskbarTapAction = "restore" | "minimize" | "focus";
+
+/**
+ * macOS-like behaviour for tapping a window's taskbar tile:
+ *  - minimized        → "restore" (un-minimize and raise it)
+ *  - already focused  → "minimize" (toggle the active window down to the bar)
+ *  - otherwise        → "focus" (raise an open, non-focused window)
+ *
+ * Pure so the taskbar UI and tests agree on the mapping; the component routes
+ * the result to restoreWindow/minimizeWindow/focusWindow.
+ */
+export function resolveTaskbarTap(
+  win: ManagedWindow,
+  focusedId: string | null,
+): TaskbarTapAction {
+  if (win.minimized) return "restore";
+  if (win.id === focusedId) return "minimize";
+  return "focus";
+}

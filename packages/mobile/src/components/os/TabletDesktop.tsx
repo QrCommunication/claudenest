@@ -1,87 +1,221 @@
 /**
- * TabletDesktop — the host of the Claude OS shell (tablet / large screens only).
+ * TabletDesktop — floating-window host for the "Claude OS" shell on tablets.
  *
- * Lays out the GNOME TopBar, the floating windows of the active workspace, the
- * bottom AppDock launcher, and the Launcher overlay. It measures its own work
- * area and feeds the size to the window-manager store so geometry (clamp, tile,
- * snap, maximize) is always relative to the real desktop.
+ * Composes the three window-manager pieces into a real desktop:
+ *  - reads the managed windows from `windowManagerStore`,
+ *  - renders each non-minimized window as an absolutely-positioned, interactive
+ *    `WindowFrame` (close/minimize/maximize + header drag + corner resize),
+ *  - stacks them by most-recently-focused order, and
+ *  - docks a `WindowTaskbar` at the bottom for restore/switch.
+ *
+ * Gated on the breakpoint: it only mounts on tablet/desktop (`isExpanded`). On
+ * phones the shell stays single-pane (full-screen navigation + session Dock),
+ * so this host renders nothing.
+ *
+ * Window *content* is supplied by the host's parent via the `renderWindow`
+ * render-prop, keeping TabletDesktop decoupled from how sessions/panels map to
+ * screens (that wiring is a separate task). All geometry math is delegated to
+ * the pure, unit-tested `utils/windowGeometry` helpers.
  */
 
-import React, { useMemo, useState } from "react";
-import { type LayoutChangeEvent, StyleSheet, Text, View } from "react-native";
-import { MaterialIcons as Icon } from "@expo/vector-icons";
-import { colors, spacing, typography } from "@/theme";
+import React, {
+  memo,
+  useCallback,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import {
-  selectOrderedWindows,
+  StyleSheet,
+  View,
+  type LayoutChangeEvent,
+  type StyleProp,
+  type ViewStyle,
+} from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { colors, layout, spacing } from "@/theme";
+import { useResponsiveLayout } from "@/hooks/useResponsiveLayout";
+import {
   useWindowManagerStore,
+  selectOrderedWindows,
 } from "@/stores/windowManagerStore";
-import { TopBar } from "./TopBar";
-import { AppDock } from "./AppDock";
-import { Launcher } from "./Launcher";
-import { FloatingWindow } from "./FloatingWindow";
+import {
+  dragTo,
+  resizeFromGrip,
+  windowLayoutRect,
+} from "@/utils/windowGeometry";
+import type { ManagedWindow } from "@/types";
+import { WindowFrame } from "./WindowFrame";
+import { WindowTaskbar } from "./WindowTaskbar";
 
-export function TabletDesktop() {
-  const [launcherOpen, setLauncherOpen] = useState(false);
+interface Size {
+  width: number;
+  height: number;
+}
 
-  const windowsRecord = useWindowManagerStore((s) => s.windows);
-  const activeWorkspaceId = useWindowManagerStore((s) => s.activeWorkspaceId);
-  const setDesktopSize = useWindowManagerStore((s) => s.setDesktopSize);
+interface DesktopWindowProps {
+  window: ManagedWindow;
+  container: Size;
+  /** Pixels reserved at the bottom for the taskbar (maximize stops above it). */
+  bottomGutter: number;
+  focused: boolean;
+  children: ReactNode;
+}
 
-  const visibleIds = useMemo(
-    () =>
-      selectOrderedWindows({ windows: windowsRecord, activeWorkspaceId })
-        .filter((w) => w.state !== "minimized")
-        .map((w) => w.id),
-    [windowsRecord, activeWorkspaceId],
+const DesktopWindow = memo(function DesktopWindow({
+  window,
+  container,
+  bottomGutter,
+  focused,
+  children,
+}: DesktopWindowProps) {
+  const moveWindow = useWindowManagerStore((s) => s.moveWindow);
+  const resizeWindow = useWindowManagerStore((s) => s.resizeWindow);
+  const focusWindow = useWindowManagerStore((s) => s.focusWindow);
+  const closeWindow = useWindowManagerStore((s) => s.closeWindow);
+  const minimizeWindow = useWindowManagerStore((s) => s.minimizeWindow);
+  const toggleMaximize = useWindowManagerStore((s) => s.toggleMaximize);
+
+  // Bounds snapshot taken when a drag/resize begins, so each move applies the
+  // cumulative translation against a fixed origin (no drift / feedback loop).
+  const dragOrigin = useRef(window.bounds);
+  const resizeOrigin = useRef(window.bounds);
+
+  const onDrag = useMemo(
+    () => ({
+      onStart: () => {
+        dragOrigin.current =
+          useWindowManagerStore.getState().windows[window.id]?.bounds ??
+          window.bounds;
+        focusWindow(window.id);
+      },
+      onMove: (t: { x: number; y: number }) =>
+        moveWindow(window.id, dragTo(dragOrigin.current, t, container)),
+    }),
+    [window.id, window.bounds, container, focusWindow, moveWindow],
   );
 
-  const onWorkAreaLayout = (e: LayoutChangeEvent) => {
-    const { width, height } = e.nativeEvent.layout;
-    if (width > 0 && height > 0) {
-      setDesktopSize({ w: Math.round(width), h: Math.round(height) });
-    }
-  };
+  const onResize = useMemo(
+    () => ({
+      onStart: () => {
+        resizeOrigin.current =
+          useWindowManagerStore.getState().windows[window.id]?.bounds ??
+          window.bounds;
+        focusWindow(window.id);
+      },
+      onMove: (t: { x: number; y: number }) =>
+        resizeWindow(window.id, resizeFromGrip(resizeOrigin.current, t)),
+    }),
+    [window.id, window.bounds, focusWindow, resizeWindow],
+  );
+
+  const rect = windowLayoutRect(window, container, bottomGutter);
 
   return (
-    <View style={styles.root}>
-      <TopBar
-        launcherOpen={launcherOpen}
-        onToggleLauncher={() => setLauncherOpen((v) => !v)}
-      />
+    <View
+      style={[
+        styles.window,
+        {
+          left: rect.left,
+          top: rect.top,
+          width: rect.width,
+          height: rect.height,
+          // Higher focusSeq = more recently focused = drawn on top.
+          zIndex: window.focusSeq + 1,
+        },
+      ]}
+    >
+      <WindowFrame
+        title={window.title}
+        subtitle={window.kind}
+        glow={focused}
+        flush
+        controls={{
+          onClose: () => closeWindow(window.id),
+          onMinimize: () => minimizeWindow(window.id),
+          onToggleMaximize: () => toggleMaximize(window.id),
+          maximized: window.maximized,
+        }}
+        onDrag={onDrag}
+        // A maximized window has no floating size to grip — resize is floating-only.
+        onResize={window.maximized ? undefined : onResize}
+        style={styles.frame}
+      >
+        {children}
+      </WindowFrame>
+    </View>
+  );
+});
 
-      <View style={styles.workArea} onLayout={onWorkAreaLayout}>
-        {visibleIds.length === 0 ? (
-          <View style={styles.empty} pointerEvents="none">
-            <Icon name="desktop-windows" size={44} color={colors.text.muted} />
-            <Text style={styles.emptyTitle}>Claude OS</Text>
-            <Text style={styles.emptyHint}>
-              Open an app from the dock below or from Activities.
-            </Text>
-          </View>
-        ) : null}
+interface TabletDesktopProps {
+  /** Render the content hosted inside a given managed window. */
+  renderWindow: (window: ManagedWindow) => ReactNode;
+  /** Optional empty-state shown when no window is open. */
+  empty?: ReactNode;
+  style?: StyleProp<ViewStyle>;
+}
 
-        {visibleIds.map((id) => (
-          <FloatingWindow key={id} windowId={id} />
-        ))}
+export const TabletDesktop = memo(function TabletDesktop({
+  renderWindow,
+  empty,
+  style,
+}: TabletDesktopProps) {
+  const { isExpanded } = useResponsiveLayout();
+  const insets = useSafeAreaInsets();
+  const windows = useWindowManagerStore(selectOrderedWindows);
+  const focusedId = useWindowManagerStore((s) => s.focusedId);
+  const [container, setContainer] = useState<Size | null>(null);
 
-        <AppDock onOpenLauncher={() => setLauncherOpen(true)} />
+  const onLayout = useCallback((e: LayoutChangeEvent) => {
+    const { width, height } = e.nativeEvent.layout;
+    setContainer((prev) =>
+      prev && prev.width === width && prev.height === height
+        ? prev
+        : { width, height },
+    );
+  }, []);
 
-        {launcherOpen ? (
-          <Launcher onClose={() => setLauncherOpen(false)} />
-        ) : null}
+  // Tablet/desktop only — the phone shell stays single-pane.
+  if (!isExpanded) return null;
+
+  // Room the maximized windows leave for the docked taskbar at the bottom.
+  const taskbarReserve =
+    insets.bottom + spacing.md + layout.os.dockHeight + spacing.sm;
+  const visible = windows.filter((w) => !w.minimized);
+
+  return (
+    <View style={[styles.surface, style]} onLayout={onLayout}>
+      {windows.length === 0 ? <View style={styles.empty}>{empty}</View> : null}
+
+      {container
+        ? visible.map((w) => (
+            <DesktopWindow
+              key={w.id}
+              window={w}
+              container={container}
+              bottomGutter={taskbarReserve}
+              focused={w.id === focusedId}
+            >
+              {renderWindow(w)}
+            </DesktopWindow>
+          ))
+        : null}
+
+      <View
+        style={[styles.taskbarSlot, { bottom: insets.bottom + spacing.md }]}
+        pointerEvents="box-none"
+      >
+        <WindowTaskbar style={styles.taskbar} />
       </View>
     </View>
   );
-}
+});
 
 const styles = StyleSheet.create({
-  root: {
+  surface: {
     flex: 1,
     backgroundColor: colors.bg.primary,
-  },
-  workArea: {
-    flex: 1,
-    position: "relative",
     overflow: "hidden",
   },
   empty: {
@@ -92,17 +226,20 @@ const styles = StyleSheet.create({
     bottom: 0,
     alignItems: "center",
     justifyContent: "center",
-    gap: spacing.sm,
   },
-  emptyTitle: {
-    ...typography.mono,
-    fontSize: 18,
-    color: colors.text.secondary,
-    letterSpacing: 1,
+  window: {
+    position: "absolute",
   },
-  emptyHint: {
-    ...typography.mono,
-    fontSize: 12,
-    color: colors.text.muted,
+  frame: {
+    flex: 1,
+  },
+  taskbarSlot: {
+    position: "absolute",
+    left: 0,
+    right: 0,
+    alignItems: "center",
+  },
+  taskbar: {
+    maxWidth: "94%",
   },
 });

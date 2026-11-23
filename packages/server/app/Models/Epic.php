@@ -51,6 +51,7 @@ class Epic extends Model
         'pr_state',
         'pr_branch',
         'finalized_at',
+        'pr_done',
     ];
 
     /**
@@ -69,6 +70,10 @@ class Epic extends Model
         'archived_at' => 'datetime',
         // Epic-level pull request tracking (see add_pr_fields_to_epics migration).
         'pr_number' => 'integer',
+        // Terminal "this epic's PR is merged/shipped" marker (see
+        // add_pr_done_to_epics migration). Drives the board's Generate-PR
+        // visibility and the merge-intent backfill via scopePreviousSiblings().
+        'pr_done' => 'boolean',
         'finalized_at' => 'datetime',
         'created_at' => 'datetime',
         'updated_at' => 'datetime',
@@ -214,11 +219,44 @@ class Epic extends Model
         return $query->whereNotNull('archived_at');
     }
 
+    /**
+     * Epics of the same project ordered strictly BEFORE the given epic. The
+     * ordering mirrors {@see scopeOrdered} — the (sort_order, created_at) tuple —
+     * so "previous" matches the board's visual order. The reference epic itself
+     * is excluded.
+     *
+     * Used by the epic-merge intent (EpicFinalizeService) to reconcile earlier
+     * siblings when a later epic's PR is merged; callers filter on `pr_done` to
+     * skip already-shipped epics.
+     */
+    public function scopePreviousSiblings($query, Epic $epic)
+    {
+        return $query
+            ->where('project_id', $epic->project_id)
+            ->whereKeyNot($epic->getKey())
+            ->where(function ($q) use ($epic) {
+                $q->where('sort_order', '<', $epic->sort_order)
+                    ->orWhere(function ($q2) use ($epic) {
+                        $q2->where('sort_order', $epic->sort_order)
+                            ->where('created_at', '<', $epic->created_at);
+                    });
+            });
+    }
+
     // ==================== ACCESSORS ====================
 
+    /**
+     * Number of *visible* tasks for this epic — tasks under an archived epic are
+     * excluded so the counter (and the progress derived from it) matches the
+     * default-visible set surfaced everywhere else. Reuses the single source of
+     * truth {@see SharedTask::scopeExcludingArchivedEpics()} rather than
+     * re-deriving the rule: it is a no-op while this epic is active (its tasks
+     * stay) and collapses to 0 once the epic is archived (archived content
+     * contributes nothing to visible metrics).
+     */
     public function getTasksCountAttribute(): int
     {
-        return $this->tasks()->count();
+        return $this->tasks()->excludingArchivedEpics()->count();
     }
 
     public function getIsArchivedAttribute(): bool
@@ -232,9 +270,29 @@ class Epic extends Model
         return ! empty($this->pr_url);
     }
 
+    /**
+     * Completed *visible* tasks — same archived-epic exclusion as
+     * {@see getTasksCountAttribute()} so the completed count and the total stay
+     * on the same set and {@see getProgressPercentageAttribute()} cannot exceed
+     * 100% on an archived epic.
+     */
     public function getCompletedTasksCountAttribute(): int
     {
-        return $this->tasks()->where('status', 'done')->count();
+        return $this->tasks()->excludingArchivedEpics()->where('status', 'done')->count();
+    }
+
+    /**
+     * Remaining *visible* tasks for this epic. Reuses
+     * {@see SharedTask::scopeRemaining()} (not done AND not stranded in a closed
+     * sprint) — the single source of truth shared with the project/sprint stats
+     * counters and SprintResource — chained after
+     * {@see SharedTask::scopeExcludingArchivedEpics()} so it follows the same
+     * archive-aware visibility as {@see getTasksCountAttribute()}: a no-op while
+     * this epic is active, collapsing to 0 once it is archived.
+     */
+    public function getRemainingTasksCountAttribute(): int
+    {
+        return $this->tasks()->excludingArchivedEpics()->remaining()->count();
     }
 
     public function getProgressPercentageAttribute(): float
